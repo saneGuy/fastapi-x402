@@ -12,6 +12,12 @@ from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.routing import Match
 
+from .authorize import (
+    get_authorize_config,
+    get_authorize_config_by_name,
+    requires_authorization,
+    requires_authorization_by_name,
+)
 from .core import (
     get_config,
     get_facilitator_client,
@@ -86,7 +92,21 @@ class PaymentMiddleware(BaseHTTPMiddleware):
 
         # If no payment required, continue normally
         if not route_handler:
+            # Even without payment, check if authorization is required
+            # Re-resolve the handler for authorization-only endpoints
+            auth_handler = self._resolve_route_handler(
+                request, requires_authorization, requires_authorization_by_name
+            )
+            if auth_handler:
+                auth_response = await self._check_authorization(request, auth_handler)
+                if auth_response is not None:
+                    return auth_response
             return await call_next(request)
+
+        # Check agent identity authorization before payment
+        auth_response = await self._check_authorization(request, route_handler)
+        if auth_response is not None:
+            return auth_response
 
         # Check if payment is required (by name or function)
         func_name = getattr(route_handler, "__name__", None)
@@ -145,7 +165,6 @@ class PaymentMiddleware(BaseHTTPMiddleware):
 
             # Only settle if the response was successful (status < 400) and auto_settle is enabled
             if response.status_code < 400 and self.auto_settle:
-                print("DEBUG: Route successful, proceeding with settlement...")
                 # Use the appropriate settle method based on client type
                 if hasattr(self.facilitator_client, "settle_payment_object"):
                     # Legacy FacilitatorClient
@@ -170,20 +189,13 @@ class PaymentMiddleware(BaseHTTPMiddleware):
                         "network": request.state.payment_requirements.network,
                         "payer": verify_response.payer,
                     }
-                    print(
-                        f"DEBUG: Settlement successful! Transaction: {settle_response.tx_hash}"
-                    )
                 else:
-                    print(f"DEBUG: Settlement failed: {settle_response.error}")
                     # Settlement failed, but since route already executed, don't break the response
                     payment_response = {
                         "success": False,
                         "error": settle_response.error or "Settlement failed",
                     }
             elif response.status_code >= 400:
-                print(
-                    f"DEBUG: Route failed with status {response.status_code}, skipping settlement"
-                )
                 # Don't settle if route failed
                 payment_response = {
                     "success": False,
@@ -223,6 +235,104 @@ class PaymentMiddleware(BaseHTTPMiddleware):
                     "Content-Type": "application/json",
                 },
             )
+
+    def _resolve_route_handler(
+        self,
+        request: Request,
+        check_func: Callable,
+        check_by_name: Callable,
+    ) -> Optional[Callable]:
+        """Resolve the route handler that satisfies a given check.
+
+        Uses the same resolution logic as the payment handler lookup.
+        """
+        for route in request.app.routes:
+            match, _ = route.matches(request.scope)
+            if match == Match.FULL:
+                if not hasattr(route, "endpoint"):
+                    continue
+
+                handler = route.endpoint
+                func_name = getattr(handler, "__name__", None)
+
+                if func_name and check_by_name(func_name):
+                    return handler
+                if check_func(handler):
+                    return handler
+
+                # Check FastAPI-wrapped functions
+                if hasattr(route, "dependant") and hasattr(route.dependant, "call"):
+                    original = route.dependant.call
+                    original_name = getattr(original, "__name__", None)
+                    if original_name and check_by_name(original_name):
+                        return original
+                    if check_func(original):
+                        return original
+        return None
+
+    async def _check_authorization(
+        self, request: Request, route_handler: Callable
+    ) -> Optional[JSONResponse]:
+        """Check agent identity authorization for a route handler.
+
+        Returns None if authorized (or no authorization required).
+        Returns a JSONResponse (401/403) if authorization fails.
+        """
+        func_name = getattr(route_handler, "__name__", None)
+        auth_config = None
+
+        if func_name and requires_authorization_by_name(func_name):
+            auth_config = get_authorize_config_by_name(func_name)
+        elif requires_authorization(route_handler):
+            auth_config = get_authorize_config(route_handler)
+
+        if not auth_config:
+            return None  # No authorization required
+
+        header_name = auth_config["header"]
+        verifier = auth_config["verifier"]
+        required = auth_config["required"]
+
+        credential = request.headers.get(header_name)
+
+        if not credential:
+            if required:
+                return JSONResponse(
+                    status_code=401,
+                    content={
+                        "error": "Agent identity required",
+                        "detail": f"Missing {header_name} header",
+                    },
+                )
+            # Optional authorization — allow through without identity
+            return None
+
+        try:
+            result = await verifier.verify(credential, request)
+        except Exception as e:
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "error": "Identity verification failed",
+                    "detail": str(e),
+                },
+            )
+
+        if not result.valid:
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "error": "Identity verification failed",
+                    "detail": result.error or "Invalid credential",
+                },
+            )
+
+        # Store verified identity on request state for downstream use
+        request.state.agent_id = result.agent_id
+        request.state.agent_metadata = result.metadata
+        request.state.agent_verified = True
+
+        return None  # Authorized — continue
 
     def _decode_payment_header(self, payment_header: str) -> dict:
         """Decode payment header exactly like CDP's decodePayment function."""

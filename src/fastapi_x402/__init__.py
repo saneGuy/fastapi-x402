@@ -1,5 +1,11 @@
 """FastAPI x402 - One-liner pay-per-request for FastAPI endpoints."""
 
+from .authorize import (
+    IdentityResult,
+    IdentityVerifier,
+    StructuralVerifier,
+    authorize,
+)
 from .core import (
     get_available_networks_for_config,
     get_config_for_network,
@@ -26,9 +32,14 @@ __all__ = [
     # Core functionality
     "init_x402",
     "pay",
+    "authorize",
     "PaymentMiddleware",
     "payment_required",
     "get_facilitator_client",
+    # Identity verification
+    "IdentityVerifier",
+    "IdentityResult",
+    "StructuralVerifier",
     # Network information
     "get_supported_networks_list",
     "get_config_for_network",
